@@ -7,11 +7,16 @@ from flask import (
     session,
     url_for,
 )
-from database import init_db, get_db
+from database import get_db, ensure_db
 from datetime import datetime, date, timedelta
 from functools import wraps
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
+import hashlib
+import hmac
 import os
+import secrets
+import time
 
 # Carrega .env (SECRET_KEY e ADMIN_PASSWORD)
 try:
@@ -21,18 +26,32 @@ except ImportError:
     pass
 
 app = Flask(__name__)
+# Render termina HTTPS no proxy; isso faz o Flask enxergar o pedido como seguro.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
-# Segurança
-app.secret_key = os.environ.get(
-    "SECRET_KEY",
-    "dev-mude-isso-em-producao"
-)
-ADMIN_PASSWORD = os.environ.get(
-    "ADMIN_PASSWORD",
-    "naiara123"
-)
+# Segurança: sem valores padrão no código. Configure no ambiente / Render.
+SECRET_KEY = (os.environ.get("SECRET_KEY") or "").strip()
+if not SECRET_KEY:
+    raise RuntimeError(
+        "Defina a variável de ambiente SECRET_KEY. "
+        "Não use um valor fixo no código."
+    )
+app.secret_key = SECRET_KEY
 
-init_db()
+ADMIN_PASSWORD = (os.environ.get("ADMIN_PASSWORD") or "").strip()
+ADMIN_ENABLED = bool(ADMIN_PASSWORD)
+
+# Cookies de sessão: o JavaScript não lê o cookie; em HTTPS o cookie só vai criptografado.
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = bool(os.environ.get("RENDER"))
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)
+app.config["DEBUG"] = False
+
+# Limite simples de tentativas de login (por IP).
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+_login_attempts = {}
 
 # =========================================================
 # UPLOAD
@@ -44,6 +63,120 @@ ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024  # 8 MB
+
+
+def _sha256(value):
+    return hashlib.sha256(value.encode("utf-8")).digest()
+
+
+def password_matches(senha):
+    if not ADMIN_ENABLED or not senha:
+        return False
+    return hmac.compare_digest(_sha256(senha), _sha256(ADMIN_PASSWORD))
+
+
+def client_ip():
+    return request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
+
+
+def login_is_blocked(ip):
+    now = time.time()
+    recent = [t for t in _login_attempts.get(ip, []) if now - t < LOGIN_WINDOW_SECONDS]
+    _login_attempts[ip] = recent
+    return len(recent) >= LOGIN_MAX_ATTEMPTS
+
+
+def register_login_failure(ip):
+    _login_attempts.setdefault(ip, []).append(time.time())
+
+
+def clear_login_failures(ip):
+    _login_attempts.pop(ip, None)
+
+
+def get_csrf_token():
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def csrf_token_ok(sent):
+    expected = session.get("csrf_token") or ""
+    sent = sent or ""
+    if not expected or not sent:
+        return False
+    return hmac.compare_digest(expected, sent)
+
+
+def request_is_same_origin():
+    """Bloqueia POST/PUT/DELETE vindos de outro site."""
+    origin = (request.headers.get("Origin") or "").rstrip("/")
+    referer = request.headers.get("Referer") or ""
+    host_url = request.host_url.rstrip("/")
+    if origin:
+        return origin == host_url
+    if referer:
+        return referer.startswith(host_url + "/") or referer == host_url
+    return False
+
+
+@app.before_request
+def prepare_request():
+    if request.path.startswith("/static/"):
+        return None
+
+    if request.endpoint != "health":
+        ensure_db()
+
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+
+    # Login usa token CSRF no formulário.
+    if request.endpoint == "login":
+        if not csrf_token_ok(request.form.get("csrf_token")):
+            return render_template(
+                "login.html",
+                erro="Sessão expirada. Recarregue a página e tente de novo.",
+                csrf_token=get_csrf_token(),
+                admin_enabled=ADMIN_ENABLED,
+            ), 400
+        return None
+
+    # Demais alterações (agendamento público e painel) precisam vir do próprio site.
+    if not request_is_same_origin():
+        if request.path.startswith("/api/") or request.path == "/agendamento":
+            return json_error("Origem não permitida.", 403)
+        return ("Origem não permitida.", 403)
+    return None
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "img-src 'self' data: blob:; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "script-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+    if request.is_secure:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
+@app.route("/health")
+def health():
+    return jsonify({"ok": True})
 
 
 def allowed_file(filename):
@@ -143,18 +276,38 @@ def login():
         return redirect(url_for("admin"))
 
     erro = None
-    if request.method == "POST":
-        senha = (request.form.get("password") or "").strip()
-        if senha and senha == ADMIN_PASSWORD:
-            session["admin_logged_in"] = True
-            session.permanent = True
-            nxt = request.args.get("next") or url_for("admin")
-            if not str(nxt).startswith("/"):
-                nxt = url_for("admin")
-            return redirect(nxt)
-        erro = "Senha incorreta."
+    if not ADMIN_ENABLED:
+        erro = "Painel desativado: configure ADMIN_PASSWORD no ambiente."
+        return render_template(
+            "login.html",
+            erro=erro,
+            csrf_token=get_csrf_token(),
+            admin_enabled=False,
+        )
 
-    return render_template("login.html", erro=erro)
+    if request.method == "POST":
+        ip = client_ip()
+        if login_is_blocked(ip):
+            erro = "Muitas tentativas. Espere alguns minutos e tente de novo."
+        else:
+            senha = (request.form.get("password") or "").strip()
+            if password_matches(senha):
+                clear_login_failures(ip)
+                session["admin_logged_in"] = True
+                session.permanent = True
+                nxt = request.args.get("next") or url_for("admin")
+                if not str(nxt).startswith("/"):
+                    nxt = url_for("admin")
+                return redirect(nxt)
+            register_login_failure(ip)
+            erro = "Senha incorreta."
+
+    return render_template(
+        "login.html",
+        erro=erro,
+        csrf_token=get_csrf_token(),
+        admin_enabled=True,
+    )
 
 
 @app.route("/logout")
@@ -1202,4 +1355,5 @@ def limpeza_banco():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host="127.0.0.1", port=5000)
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(debug=False, host="0.0.0.0", port=port)

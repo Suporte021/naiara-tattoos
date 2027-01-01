@@ -110,11 +110,14 @@
         <div class="erro">{{ erro }}</div>
         {% endif %}
 
+        {% if admin_enabled %}
         <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <label for="password">Senha</label>
             <input type="password" id="password" name="password" required autofocus placeholder="Digite a senha">
             <button type="submit">Entrar</button>
         </form>
+        {% endif %}
 
         <a class="back" href="/">← Voltar ao site</a>
     </div>

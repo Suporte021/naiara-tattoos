@@ -1100,6 +1100,10 @@ O pedido está como *pendente*. Aguardo sua confirmação!`;
             numero = "55" + numero;
         }
 
+        if (!numero) {
+            numero = "5574988037888";
+        }
+
         if (numero.length >= 12) {
             const url = `https://wa.me/${numero}?text=${encodeURIComponent(mensagem)}`;
 

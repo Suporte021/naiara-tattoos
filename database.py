@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import threading
 
 try:
     from dotenv import load_dotenv
@@ -14,14 +15,22 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
+# Pode virar False se o Postgres estiver fora do ar (ex.: banco free expirado).
 USE_POSTGRES = bool(DATABASE_URL)
+
+_init_lock = threading.Lock()
+_initialized = False
 
 
 def get_connection():
     if USE_POSTGRES:
         import psycopg2
         from psycopg2.extras import RealDictCursor
-        return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+        return psycopg2.connect(
+            DATABASE_URL,
+            cursor_factory=RealDictCursor,
+            connect_timeout=5,
+        )
 
     conn = sqlite3.connect(SQLITE_PATH)
     conn.row_factory = sqlite3.Row
@@ -62,12 +71,35 @@ class DB:
         self.conn.close()
 
 
+def ensure_db():
+    """Cria as tabelas na primeira necessidade, sem travar o start do servidor."""
+    global _initialized
+    if _initialized:
+        return
+    with _init_lock:
+        if _initialized:
+            return
+        init_db()
+        _initialized = True
+
+
 def get_db():
+    ensure_db()
     return DB(get_connection())
 
 
 def init_db():
-    db = get_db()
+    global USE_POSTGRES
+    try:
+        db = DB(get_connection())
+    except Exception as e:
+        if USE_POSTGRES:
+            print("Postgres indisponível, usando SQLite neste processo:", e)
+            USE_POSTGRES = False
+            db = DB(get_connection())
+        else:
+            raise
+
     try:
         if USE_POSTGRES:
             _init_postgres(db)
@@ -244,7 +276,7 @@ def _seed(db):
 
     defaults = {
         "artist_name": "Naiara",
-        "whatsapp": "",
+        "whatsapp": "5574988037888",
         "instagram": "",
         "default_duration": "60",
         "description": "Fine line tattoo",
